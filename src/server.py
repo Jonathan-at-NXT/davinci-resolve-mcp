@@ -60,7 +60,7 @@ logger = logging.getLogger("resolve-mcp")
 
 # ─── MCP Server ───────────────────────────────────────────────────────────────
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP, Image
 mcp = FastMCP(
     "DaVinciResolveMCP",
     instructions=(
@@ -2529,6 +2529,1184 @@ def fusion_comp(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[st
 # ═══════════════════════════════════════════════════════════════════════════════
 # Server Startup
 # ═══════════════════════════════════════════════════════════════════════════════
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# EXTENSIONS — ported from barckley75/resolve-claude-mcp + NXT-Captions research
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# ── shared helpers for the extension tools ──────────────────────────────────────
+
+def _tl_fps(tl) -> float:
+    """Timeline frame rate as float (e.g. 25.0, 23.976)."""
+    try:
+        return float(tl.GetSetting("timelineFrameRate"))
+    except Exception:
+        return 25.0
+
+def _frame_to_srt(frame_rel: int, fps: float) -> str:
+    """Timeline-start-relative frame -> SRT timestamp HH:MM:SS,mmm."""
+    ms = int(round(frame_rel * 1000.0 / fps))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+def _captions_dir() -> str:
+    d = os.path.join(os.path.expanduser("~"), "Documents", "resolve-captions")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+_UMLAUT = {"Ü": "UE", "Ä": "AE", "Ö": "OE", "ü": "ue", "ä": "ae", "ö": "oe", "ß": "SS"}
+
+def _sanitize_name(name: str) -> str:
+    for k, v in _UMLAUT.items():
+        name = name.replace(k, v)
+    out = []
+    for ch in name:
+        if ch.isalnum():
+            out.append(ch)
+        elif ch in " -_":
+            out.append("_")
+    result = "".join(out)
+    while "__" in result:
+        result = result.replace("__", "_")
+    return result.strip("_") or "clip"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# EXT TOOL: execute_resolve_code  (power tool)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@mcp.tool()
+def execute_resolve_code(code: str) -> Dict[str, Any]:
+    """Execute arbitrary Python in the DaVinci Resolve scripting environment.
+
+    Use for operations not covered by a dedicated tool. Pre-loaded namespace:
+      resolve, project, mediaPool, timeline (may be None), mediaStorage, fusion.
+    Use print(...) for output, or assign a variable named `result`.
+    Returns {success, output, result}.
+    """
+    import io
+    from contextlib import redirect_stdout
+    resolve = get_resolve()
+    if resolve is None:
+        return _err("Not connected to DaVinci Resolve. Is Resolve running?")
+    pm = resolve.GetProjectManager()
+    project = pm.GetCurrentProject() if pm else None
+    mediaPool = project.GetMediaPool() if project else None
+    timeline = project.GetCurrentTimeline() if project else None
+    ns = {
+        "resolve": resolve, "project": project, "mediaPool": mediaPool,
+        "timeline": timeline, "mediaStorage": resolve.GetMediaStorage(),
+        "fusion": resolve.Fusion() if hasattr(resolve, "Fusion") else None,
+        "pm": pm,
+    }
+    buf = io.StringIO()
+    try:
+        with redirect_stdout(buf):
+            exec(code, ns)
+        return {"success": True, "output": buf.getvalue(), "result": _ser(ns.get("result"))}
+    except Exception as e:
+        import traceback
+        return {"error": str(e), "traceback": traceback.format_exc(), "output": buf.getvalue()}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# EXT TOOL: resolve_screenshot  -> Image
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@mcp.tool()
+def resolve_screenshot(display: int = 0) -> Image:
+    """Capture the screen so you can SEE Resolve's current state (macOS).
+
+    Call before/after visual changes or whenever the user describes something
+    on screen. Captures the whole display (Resolve is typically full-screen).
+    Requires Screen Recording permission for the host app (Cursor) in
+    System Settings > Privacy & Security > Screen Recording.
+
+    Parameters:
+      display: 0-based display index to capture (default 0 = main display).
+    """
+    if platform.system() != "Darwin":
+        raise RuntimeError("resolve_screenshot currently supports macOS only.")
+    tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+    tmp.close()
+    try:
+        subprocess.run(
+            ["screencapture", "-x", "-D", str(display + 1), tmp.name],
+            check=True, capture_output=True,
+        )
+        with open(tmp.name, "rb") as f:
+            data = f.read()
+        if not data:
+            raise RuntimeError(
+                "Screenshot was empty. Grant Screen Recording permission to Cursor "
+                "in System Settings > Privacy & Security > Screen Recording, then restart it."
+            )
+        return Image(data=data, format="png")
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# EXT TOOL: timeline_audio  (voice isolation — Studio only)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@mcp.tool()
+def timeline_audio(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Audio-track operations on the current timeline (DaVinci Resolve Studio).
+
+    Actions:
+      get_voice_isolation(track_index) -> {state}
+      set_voice_isolation(track_index, enabled, amount?=100) -> {success}
+    """
+    p = params or {}
+    _, tl, err = _get_tl()
+    if err:
+        return err
+    ti = int(p.get("track_index", 1))
+    if action == "get_voice_isolation":
+        if not hasattr(tl, "GetVoiceIsolationState"):
+            return _err("Voice Isolation not available in this Resolve version.")
+        return {"success": True, "state": _ser(tl.GetVoiceIsolationState(ti))}
+    elif action == "set_voice_isolation":
+        if not hasattr(tl, "SetVoiceIsolationState"):
+            return _err("Voice Isolation not available in this Resolve version.")
+        ok = tl.SetVoiceIsolationState(
+            ti, {"isEnabled": bool(p.get("enabled", True)), "amount": int(p.get("amount", 100))}
+        )
+        return _ok() if ok else _err("Failed to set voice isolation state")
+    return _unknown(action, ["get_voice_isolation", "set_voice_isolation"])
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# EXT TOOL: whisper  (local mlx-whisper transcription — Apple Silicon)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _whisper_cache_dir():
+    d = os.path.join(_captions_dir(), "cache")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+def _whisper_cache_key(file_path, model, language, word_timestamps):
+    """Key a transcript to its SOURCE file (size+mtime) + settings — reuse across timelines."""
+    import hashlib
+    st = os.stat(file_path)
+    raw = f"{os.path.abspath(file_path)}|{st.st_size}|{int(st.st_mtime)}|{model}|{language}|{int(bool(word_timestamps))}"
+    return hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+def _whisper_transcribe_cached(wt, fp, model, language, word_timestamps, force):
+    """transcribe() with a per-source-clip JSON cache."""
+    import json as _json
+    fp = os.path.expanduser(fp)
+    key = _whisper_cache_key(fp, model, language, word_timestamps)
+    cache_path = os.path.join(_whisper_cache_dir(), key + ".json")
+    if not force and os.path.isfile(cache_path):
+        try:
+            with open(cache_path, encoding="utf-8") as f:
+                res = _json.load(f)
+            res["_cached"] = True
+            return res, cache_path
+        except (ValueError, OSError):
+            pass  # corrupt/truncated cache → re-transcribe
+    res = wt.transcribe(fp, model=model, language=language, word_timestamps=word_timestamps)
+    res["_cached"] = False
+    tmp = cache_path + ".tmp"  # atomic write so a kill can't leave a truncated cache
+    with open(tmp, "w", encoding="utf-8") as f:
+        _json.dump(res, f, ensure_ascii=False)
+    os.replace(tmp, cache_path)
+    return res, cache_path
+
+@mcp.tool()
+def whisper(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Local speech-to-text via mlx-whisper — more accurate timing than Resolve's
+    transcript/AI-subtitles, with word-level timestamps and a per-source-clip cache.
+
+    Timings for a given source file are computed once and reused across timelines
+    and projects (cache keyed by file size+mtime+settings).
+
+    Actions:
+      list_models() -> {models}
+      transcribe(file_path, model?='turbo', language?, word_timestamps?=false, force?=false)
+          -> {language, text, segments[, words], _cached}
+      export_srt(file_path, model?, language?, word_timestamps?, granularity?='segment'|'word',
+                 srt_path?, force?) -> {srt_path, count}
+      flag_review(file_path, model?, language?, threshold?=0.5)
+          -> {flagged:[{word,start,prob}]}  low-confidence words for a human/LLM pass
+      transcribe_and_add(file_path, model?, language?, granularity?, force?)  [lands on first empty subtitle track]
+          -> transcribe -> SRT -> import -> append to an EMPTY subtitle track.
+      cache_info() -> {dir, entries}; cache_clear() -> {removed}
+
+    Requires: mlx-whisper>=0.4.3 in the venv + ffmpeg (both installed).
+    """
+    p = params or {}
+    try:
+        from src.utils import whisper_transcribe as wt
+    except Exception:
+        from utils import whisper_transcribe as wt
+
+    if action == "list_models":
+        return {"success": True, "models": wt.WHISPER_MODELS, "default": wt.DEFAULT_MODEL}
+    if action == "cache_info":
+        d = _whisper_cache_dir()
+        return {"success": True, "dir": d, "entries": len(os.listdir(d))}
+    if action == "cache_clear":
+        d = _whisper_cache_dir()
+        n = 0
+        for f in os.listdir(d):
+            os.remove(os.path.join(d, f)); n += 1
+        return {"success": True, "removed": n}
+
+    if action in ("transcribe", "export_srt", "transcribe_and_add", "flag_review"):
+        fp = p.get("file_path")
+        if not fp:
+            return _err("file_path is required")
+        if not os.path.isfile(os.path.expanduser(fp)):
+            return _err(f"file not found: {fp}")
+        wts = bool(p.get("word_timestamps")) or action in ("flag_review",) \
+            or p.get("granularity") == "word"
+        try:
+            res, cache_path = _whisper_transcribe_cached(
+                wt, fp, p.get("model", wt.DEFAULT_MODEL), p.get("language"),
+                wts, bool(p.get("force")))
+        except Exception as e:
+            return _err(str(e))
+        segs = res.get("segments", [])
+
+        if action == "transcribe":
+            return {"success": True, "language": res.get("language"), "text": res.get("text"),
+                    "segments": segs, "cached": res.get("_cached"), "cache_path": cache_path}
+        if action == "flag_review":
+            return {"success": True, "flagged": wt.flag_low_confidence(segs, float(p.get("threshold", 0.5))),
+                    "total_words": sum(len(s.get("words", [])) for s in segs)}
+
+        srt = wt.words_to_srt(segs) if p.get("granularity") == "word" else wt.segments_to_srt(segs)
+        count = srt.count(" --> ")
+        if action == "export_srt":
+            srt_path = p.get("srt_path") or os.path.join(
+                _captions_dir(), os.path.splitext(os.path.basename(fp))[0] + ".srt")
+            with open(srt_path, "w", encoding="utf-8") as f:
+                f.write(srt)
+            return {"success": True, "srt_path": srt_path, "count": count, "cached": res.get("_cached")}
+
+        # transcribe_and_add: import to the media pool + append. Use a UNIQUE srt
+        # path — ImportMedia dedupes by path and returns nothing on re-import.
+        pm, proj, mp, merr = _get_mp()
+        if merr:
+            return merr
+        fd, srt_path = tempfile.mkstemp(prefix="whisper_", suffix=".srt", dir=_captions_dir())
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(srt)
+        imported = mp.ImportMedia([srt_path])
+        if not imported:
+            return _err(f"ImportMedia failed for {srt_path}")
+        appended = mp.AppendToTimeline([{"mediaPoolItem": imported[0]}])
+        return {"success": bool(appended), "srt_path": srt_path, "count": count,
+                "note": "SRT lands on the first EMPTY subtitle track, timed from timeline start. "
+                        "track_index is not honored by AppendToTimeline."}
+
+    return _unknown(action, ["list_models", "transcribe", "export_srt", "flag_review",
+                             "transcribe_and_add", "cache_info", "cache_clear"])
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# EXT TOOL: subtitle  (SRT round-trip — the only way to EDIT existing subtitles)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@mcp.tool()
+def subtitle(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Read and EDIT existing subtitle items on a timeline subtitle track.
+
+    Resolve's API cannot mutate subtitle items directly (SetName/SetProperty
+    silently fail), so edits go through a delete -> ImportMedia(SRT) ->
+    AppendToTimeline round-trip with timeline-start-relative timestamps.
+    (Discovered in the NXT-Captions project; see reference_resolve_subtitle_api.)
+
+    Actions:
+      export(track_index?=1, srt_path?)
+          -> {srt_path, count, entries:[{index, text, start_frame, end_frame}]}
+      edit_text(track_index?=1, texts:[str,...])
+          -> keep existing timings, replace each item's text 1:1 (len must match).
+      replace(track_index?=1, entries:[{text, start_frame, end_frame}, ...])
+          -> full rebuild at the given absolute timeline frames.
+
+    Notes: the target subtitle track must be the FIRST subtitle track (append
+    ignores trackIndex). Round-trip is undoable in Resolve with Cmd+Z.
+    """
+    p = params or {}
+    pm, proj, mp, merr = _get_mp()
+    if merr:
+        return merr
+    tl = proj.GetCurrentTimeline()
+    if not tl:
+        return _err("No current timeline")
+    ti = int(p.get("track_index", 1))
+    if ti > tl.GetTrackCount("subtitle"):
+        return _err(f"Subtitle track {ti} does not exist "
+                    f"(timeline has {tl.GetTrackCount('subtitle')}).")
+
+    fps = _tl_fps(tl)
+    start = tl.GetStartFrame()
+    items = tl.GetItemListInTrack("subtitle", ti) or []
+
+    def snapshot():
+        out = []
+        for it in items:
+            s = it.GetStart()
+            out.append({"text": it.GetName(), "start_frame": s,
+                        "end_frame": s + it.GetDuration()})
+        return out
+
+    if action == "export":
+        entries = snapshot()
+        srt_lines = []
+        for i, e in enumerate(entries, 1):
+            srt_lines.append(
+                f"{i}\n{_frame_to_srt(e['start_frame'] - start, fps)} --> "
+                f"{_frame_to_srt(e['end_frame'] - start, fps)}\n{e['text']}\n")
+        srt = "\n".join(srt_lines)
+        srt_path = p.get("srt_path") or os.path.join(_captions_dir(), "subtitle_export.srt")
+        with open(srt_path, "w", encoding="utf-8") as f:
+            f.write(srt)
+        for i, e in enumerate(entries):
+            e["index"] = i
+        return {"success": True, "srt_path": srt_path, "count": len(entries), "entries": entries}
+
+    # build the target entry set for edit_text / replace
+    if action == "edit_text":
+        texts = p.get("texts")
+        if not isinstance(texts, list):
+            return _err("texts (list of strings) is required")
+        existing = snapshot()
+        if len(texts) != len(existing):
+            return _err(f"texts has {len(texts)} items but track has {len(existing)}.")
+        entries = [{"text": t, "start_frame": e["start_frame"], "end_frame": e["end_frame"]}
+                   for t, e in zip(texts, existing)]
+    elif action == "replace":
+        entries = p.get("entries")
+        if not isinstance(entries, list) or not entries:
+            return _err("entries (list of {text,start_frame,end_frame}) is required")
+        for i, e in enumerate(entries):
+            try:
+                sf, ef = int(e["start_frame"]), int(e["end_frame"])
+            except (KeyError, TypeError, ValueError):
+                return _err(f"entry {i}: numeric start_frame and end_frame required")
+            if sf < start or ef <= sf:
+                return _err(f"entry {i}: need timeline_start({start}) <= start_frame < end_frame "
+                            f"(got start={sf}, end={ef}). Frames are absolute timeline frames.")
+    else:
+        return _unknown(action, ["export", "edit_text", "replace"])
+
+    # AppendToTimeline ignores trackIndex and lands on the FIRST empty subtitle
+    # track, so mutating any other track would misplace captions and destroy the
+    # target track's originals. Restrict mutation to track 1.
+    if ti != 1:
+        return _err("edit_text/replace only reliably target the FIRST subtitle track "
+                    "(Resolve's AppendToTimeline ignores trackIndex). Use track_index=1. "
+                    "(export works on any track.)")
+
+    # write SRT with timeline-start-relative timestamps.
+    # Unique filename per call: Resolve's ImportMedia dedupes by path and returns
+    # nothing when re-importing an already-imported file, so never reuse a path.
+    srt_lines = []
+    for i, e in enumerate(entries, 1):
+        srt_lines.append(
+            f"{i}\n{_frame_to_srt(int(e['start_frame']) - start, fps)} --> "
+            f"{_frame_to_srt(int(e['end_frame']) - start, fps)}\n{e['text']}\n")
+    fd, srt_path = tempfile.mkstemp(prefix="subtitle_rt_", suffix=".srt", dir=_captions_dir())
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("\n".join(srt_lines))
+
+    # Round-trip. IMPORT FIRST (media-pool only, no timeline change) and verify it
+    # succeeded BEFORE deleting the originals — so a failed import loses nothing.
+    imported = mp.ImportMedia([srt_path])
+    if not imported:
+        return _err(f"ImportMedia failed for {srt_path} — no changes made to the timeline.")
+    if items:
+        tl.DeleteClips(items, False)
+    appended = mp.AppendToTimeline([{"mediaPoolItem": imported[0]}])
+    if not appended:
+        return _err("AppendToTimeline failed after delete — press Cmd+Z in Resolve to "
+                    "restore the original subtitles.")
+    return {"success": True, "count": len(entries), "srt_path": srt_path}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# EXT TOOL: markers_to_render_jobs  (one render job per timeline marker)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@mcp.tool()
+def markers_to_render_jobs(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Create one render job per timeline marker (MarkIn/MarkOut = marker range).
+
+    Encodes the validated marker->render workflow: frame IDs from GetMarkers are
+    timeline-start-relative, render MarkIn/MarkOut must be absolute
+    (start_frame + marker_frame). Single-clip mode, umlaut-safe CustomName.
+    Jobs are queued only — pass start=True to also begin rendering.
+
+    Parameters (all optional except where noted):
+      target_dir=REQUIRED (output folder), format='mov', codec='H264',
+      single_clip=True, name_prefix='', marker_color=None (filter to one color),
+      width, height, bitrate (kbps), start=False
+
+    IMPORTANT: target_dir is required. AddRenderJob without a valid output
+    directory opens a modal file dialog in Resolve that blocks the scripting
+    thread, so this tool refuses to run until target_dir is set.
+    """
+    p = params or {}
+    target_dir = p.get("target_dir")
+    if not target_dir or not os.path.isdir(os.path.expanduser(target_dir)):
+        return _err("target_dir is required and must be an existing directory "
+                    "(prevents a modal render dialog that would freeze Resolve).")
+    target_dir = os.path.expanduser(target_dir)
+
+    _, tl, err = _get_tl()
+    if err:
+        return err
+    _, proj, perr = _check()
+    if perr:
+        return perr
+
+    markers = tl.GetMarkers() or {}
+    if not markers:
+        return _err("Timeline has no markers.")
+    start_frame = tl.GetStartFrame()
+
+    # snapshot the user's Deliver-page render mode/format/codec so we can restore it
+    prev_mode = proj.GetCurrentRenderMode()
+    prev_fc = proj.GetCurrentRenderFormatAndCodec() or {}
+    proj.SetCurrentRenderMode(1 if p.get("single_clip", True) else 0)
+    proj.SetCurrentRenderFormatAndCodec(p.get("format", "mov"), p.get("codec", "H264"))
+
+    base = {"TargetDir": target_dir}
+    if p.get("width"):
+        base["FormatWidth"] = int(p["width"])
+    if p.get("height"):
+        base["FormatHeight"] = int(p["height"])
+    if p.get("bitrate"):
+        base["TargetBitrate"] = int(p["bitrate"])
+
+    color_filter = p.get("marker_color")
+    prefix = p.get("name_prefix", "")
+    jobs = []
+    failed = []
+    for idx, mframe in enumerate(sorted(markers, key=lambda k: int(k))):
+        m = markers[mframe]
+        if color_filter and m.get("color") != color_filter:
+            continue
+        mark_in = start_frame + int(mframe)
+        mark_out = mark_in + int(m.get("duration", 1)) - 1
+        name = _sanitize_name(f"{prefix}{idx + 1:02d}_{m.get('name', 'marker')}")
+        settings = dict(base)
+        settings.update({"MarkIn": mark_in, "MarkOut": mark_out, "CustomName": name})
+        proj.SetRenderSettings(settings)
+        job_id = proj.AddRenderJob()
+        if job_id:
+            jobs.append({"job_id": job_id, "name": name, "mark_in": mark_in, "mark_out": mark_out})
+        else:
+            failed.append(name)
+
+    # restore the user's render mode/format/codec (queued jobs keep their own settings)
+    try:
+        if prev_mode is not None:
+            proj.SetCurrentRenderMode(prev_mode)
+        if prev_fc.get("format") and prev_fc.get("codec"):
+            proj.SetCurrentRenderFormatAndCodec(prev_fc["format"], prev_fc["codec"])
+    except Exception:
+        pass
+
+    if not jobs:
+        return _err(f"No render jobs were created (AddRenderJob returned empty). "
+                    f"Attempted: {failed}")
+    started = False
+    if p.get("start"):
+        started = bool(proj.StartRendering([j["job_id"] for j in jobs]))
+    result = {"success": True, "count": len(jobs), "jobs": jobs, "started": started}
+    if failed:
+        result["failed"] = failed
+    return result
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# EXT TOOL: materialize_template  (.setting/.comp -> MediaPool Fusion clip)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@mcp.tool()
+def materialize_template(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Turn a Fusion .setting/.comp file into a MediaPool Fusion clip.
+
+    Validated 4-step path (mediaPool.ImportMedia does NOT work for .setting):
+      1. create a scratch timeline
+      2. InsertFusionCompositionIntoTimeline -> empty Fusion comp item
+      3. item.ImportFusionComp(path) -> loads the .setting into that comp
+      4. timeline.CreateFusionClip([item]) -> a MediaPool item, then move to a bin
+
+    Produces an editable Fusion CLIP (not a bakeable Text+ generator — for a
+    caption-bakeable Text+ use a .drb import instead; see drb tool).
+
+    Parameters:
+      setting_path (required), bin_name='NXT Captions', item_name=None (rename),
+      keep_scratch=False
+    """
+    p = params or {}
+    setting_path = p.get("setting_path")
+    if not setting_path or not os.path.isfile(os.path.expanduser(setting_path)):
+        return _err("setting_path is required and must be an existing file.")
+    setting_path = os.path.expanduser(setting_path)
+
+    pm, proj, mp, merr = _get_mp()
+    if merr:
+        return merr
+    orig = proj.GetCurrentTimeline()
+    scratch_name = "ZZMAT_" + os.urandom(4).hex()  # unique → cleanup can't hit user clips
+    scratch = mp.CreateEmptyTimeline(scratch_name)
+    if not scratch:
+        return _err("Failed to create scratch timeline")
+    proj.SetCurrentTimeline(scratch)
+    try:
+        item = scratch.InsertFusionCompositionIntoTimeline()
+        if not item:
+            return _err("InsertFusionCompositionIntoTimeline returned nothing")
+        if not item.ImportFusionComp(setting_path):
+            return _err(f"ImportFusionComp failed for {setting_path}")
+        new_clip = scratch.CreateFusionClip([item])
+        if not new_clip:
+            return _err("CreateFusionClip returned nothing")
+        # rename (best effort — MediaPoolItem has no SetName)
+        if p.get("item_name"):
+            try:
+                new_clip.SetClipProperty("Clip Name", p["item_name"])
+            except Exception:
+                pass
+        # move to target bin
+        bin_name = p.get("bin_name", "NXT Captions")
+        root = mp.GetRootFolder()
+        target = None
+        for f in (root.GetSubFolderList() or []):
+            if f.GetName() == bin_name:
+                target = f
+                break
+        if target is None:
+            target = mp.AddSubFolder(root, bin_name)
+        moved = False
+        if target:
+            moved = bool(mp.MoveClips([new_clip], target))
+        return {"success": True, "item_name": new_clip.GetName(),
+                "bin": bin_name, "moved": moved, "unique_id": new_clip.GetUniqueId()}
+    finally:
+        # delete scratch timeline + restore original
+        if orig:
+            proj.SetCurrentTimeline(orig)
+        if not p.get("keep_scratch"):
+            root = mp.GetRootFolder()
+            def _walk(f):
+                for c in (f.GetClipList() or []):
+                    yield c
+                for s in (f.GetSubFolderList() or []):
+                    yield from _walk(s)
+            trash = [c for c in _walk(root) if c.GetName() == scratch_name]
+            if trash:
+                mp.DeleteClips(trash)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# EXT TOOL: apply_cls  (character-level styling on a Text+ via comp.Paste)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# Common CLS property IDs (see reference_fusion_cls_schema). String-valued: 100,109.
+CLS_PROPS = {
+    "Font": 100, "Size": 102, "Underline": 105, "Style": 109, "Opacity": 2600,
+    "Red": 2401, "Green": 2402, "Blue": 2403, "Alpha": 2400,
+    "SizeX": 2750, "SizeY": 2751, "AngleZ": 2732, "CharacterSpacing": 1300,
+}
+_CLS_STRING_IDS = {100, 109}
+
+def _cls_lua_array(ranges):
+    """Build the Lua Array entry lines for the CLS recipe."""
+    lines = []
+    for rg in ranges:
+        s, e = int(rg["start"]), int(rg["end"])
+        for key, val in (rg.get("props") or {}).items():
+            pid = int(CLS_PROPS.get(key, key))
+            if isinstance(val, str) or pid in _CLS_STRING_IDS:
+                v = 'String = "%s"' % str(val).replace('"', '\\"')
+            else:
+                v = "Value = %s" % repr(float(val))
+            lines.append("                        { %d, %d, %d, %s }," % (pid, s, e, v))
+    return "\n".join(lines)
+
+def _cls_generate_lua(text, ranges, tool_name="Template", modifier_name="NXT_CLS"):
+    esc = text.replace("\\", "\\\\").replace('"', '\\"')
+    return '''-- NXT CLS — run inside Resolve's Fusion console or plugin (comp must be reachable)
+local comp = comp or fusion:GetCurrentComp()
+comp:StartUndo("Apply CLS")
+comp:Paste({
+    Tools = {
+        %s = {
+            __ctor = "StyledTextCLS",
+            Inputs = {
+                Text              = { __ctor="Input", Value = "%s" },
+                Softness          = { __ctor="Input", Value = 1 },
+                TransformRotation = { __ctor="Input", Value = 1 },
+                CharacterLevelStyling = { __ctor="Input", Value = {
+                    __ctor = "StyledText",
+                    Array = {
+%s
+                    },
+                    Value = "",
+                }},
+            },
+        },
+    },
+})
+for _, t in pairs(comp:GetToolList(false) or {}) do
+    if t:GetAttrs().TOOLS_Name == "%s" then
+        local tp = comp:FindTool("%s")
+        if tp then tp.StyledText = t.StyledText end
+        break
+    end
+end
+comp:EndUndo(true)
+''' % (modifier_name, esc, _cls_lua_array(ranges), modifier_name, tool_name)
+
+@mcp.tool()
+def apply_cls(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Character-Level Styling (per-character text style) for a Text+.
+
+    Fusion only honors CLS written via `comp:Paste` from INSIDE Resolve's Fusion
+    context — an external MCP process cannot populate the typed CharacterLevelStyling
+    input (comp.Paste from Python and fusion.Execute both fail to attach it).
+    So this tool GENERATES the exact validated Lua recipe (StyledTextCLS modifier +
+    per-range overrides + wiring), which you run in the Fusion console or from the
+    NXT-Captions plugin where `comp` is reachable.
+
+    Actions:
+      list_props() -> style property names -> IDs (char indices 0-based inclusive)
+      generate_lua(text=REQUIRED, ranges=[{start,end,props:{Font|Style|Red|...: v}}],
+                   tool_name='Template', modifier_name='NXT_CLS') -> {lua}
+
+    Font/Style take strings; colors are 0..1 floats; sizes/angles numeric.
+    """
+    p = params or {}
+    if action == "list_props":
+        return {"success": True, "props": CLS_PROPS, "string_valued_ids": sorted(_CLS_STRING_IDS),
+                "note": "char indices 0-based inclusive; colors 0..1; Font/Style are strings"}
+    if action == "generate_lua":
+        text = p.get("text")
+        if not text:
+            return _err("text (the full Text+ string) is required")
+        lua = _cls_generate_lua(text, p.get("ranges", []),
+                                p.get("tool_name", "Template"), p.get("modifier_name", "NXT_CLS"))
+        return {"success": True, "lua": lua,
+                "note": "Run inside Resolve's Fusion console / NXT plugin; external scripting cannot attach CLS."}
+    return _unknown(action, ["list_props", "generate_lua"])
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# EXT TOOL: drb  (inspect / merge DaVinci .drb bin bundles — pure Python)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@mcp.tool()
+def drb(action: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Inspect or merge DaVinci .drb bin exports (Text+ generator bundles).
+
+    Comps are moved verbatim on merge (never recompressed — Resolve drops
+    injected data otherwise; see reference_resolve_drb_bundle).
+
+    Actions:
+      inspect(path) -> folders + generators (name, dbid, parent folder)
+      merge(source_path, target_path, out_path, generator_names?=all)
+          -> copy generator Element blocks from source into target's bin.
+    """
+    p = params or {}
+    try:
+        from src.utils import drb_tools as dt
+    except Exception:
+        from utils import drb_tools as dt
+    if action == "inspect":
+        path = p.get("path")
+        if not path or not os.path.isfile(os.path.expanduser(path)):
+            return _err("path is required and must be an existing .drb file")
+        return dt.inspect(os.path.expanduser(path))
+    elif action == "merge":
+        for k in ("source_path", "target_path", "out_path"):
+            if not p.get(k):
+                return _err(f"{k} is required")
+        return dt.merge(os.path.expanduser(p["source_path"]),
+                        os.path.expanduser(p["target_path"]),
+                        os.path.expanduser(p["out_path"]),
+                        p.get("generator_names"))
+    return _unknown(action, ["inspect", "merge"])
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# EXT TOOL: rough_cut  (text-based editing — keep-ranges -> new timeline)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _find_pool_clip(mp, clip_name=None, unique_id=None):
+    def walk(f):
+        for c in (f.GetClipList() or []):
+            yield c
+        for s in (f.GetSubFolderList() or []):
+            yield from walk(s)
+    for c in walk(mp.GetRootFolder()):
+        if unique_id and c.GetUniqueId() == unique_id:
+            return c
+        if clip_name and c.GetName() == clip_name:
+            return c
+    return None
+
+@mcp.tool()
+def rough_cut(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Build a rough cut on a NEW timeline from keep-ranges (text-based editing).
+
+    An LLM picks which spoken passages to keep from a word-timestamped transcript
+    (see whisper); this renders that decision into Resolve by appending each kept
+    range of the source clip, in order, onto a fresh timeline.
+
+    Parameters:
+      clip_name OR clip_unique_id (required) — the source clip in the Media Pool
+      keep_ranges (required) — [{start_sec, end_sec}, ...] in source-clip seconds
+      timeline_name='ROUGH CUT'
+      fps=None — override source fps (else read from clip 'FPS')
+
+    Returns the new timeline name, segment count and total frames.
+    """
+    p = params or {}
+    ranges = p.get("keep_ranges")
+    if not isinstance(ranges, list) or not ranges:
+        return _err("keep_ranges (list of {start_sec, end_sec}) is required")
+    pm, proj, mp, merr = _get_mp()
+    if merr:
+        return merr
+    clip = _find_pool_clip(mp, p.get("clip_name"), p.get("clip_unique_id"))
+    if not clip:
+        return _err("Source clip not found (clip_name / clip_unique_id).")
+    try:
+        fps = float(p.get("fps") or clip.GetClipProperty("FPS"))
+    except Exception:
+        return _err("Could not determine source fps; pass fps explicitly.")
+    total_frames = int(clip.GetClipProperty("Frames") or 0)
+
+    clip_infos = []
+    for i, rg in enumerate(ranges):
+        sf = int(round(float(rg["start_sec"]) * fps))
+        ef = int(round(float(rg["end_sec"]) * fps)) - 1
+        # clamp BOTH ends into the clip before validating, so a start past the
+        # clip end can't slip through the ef<sf guard and yield endFrame<startFrame
+        if total_frames:
+            sf = max(0, min(sf, total_frames - 1))
+            ef = max(0, min(ef, total_frames - 1))
+        else:
+            sf = max(0, sf)
+        if ef < sf:
+            return _err(f"Range {i}: start_sec is at/after the clip end or end<=start ({rg}).")
+        clip_infos.append({"mediaPoolItem": clip, "startFrame": sf, "endFrame": ef})
+
+    name = p.get("timeline_name", "ROUGH CUT")
+    tl = mp.CreateEmptyTimeline(name)
+    if not tl:
+        return _err(f"Failed to create timeline '{name}' (name may already exist).")
+    proj.SetCurrentTimeline(tl)
+    appended = mp.AppendToTimeline(clip_infos)
+    seg_frames = [ci["endFrame"] - ci["startFrame"] + 1 for ci in clip_infos]
+    return {"success": bool(appended), "timeline": name, "segments": len(clip_infos),
+            "total_frames": sum(seg_frames), "fps": fps,
+            "note": "Segments appended in order; refine ranges and re-run on a new name as needed."}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# EXT TOOL: timeline_transcript  (word-accurate transcript in TIMELINE frames)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _render_dir():
+    d = os.path.join(_captions_dir(), "render")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+def _render_timeline_audio(proj, mark_in, mark_out, name, timeout=900):
+    """Render the current timeline's audio (MarkIn..MarkOut) via the 'Audio Only'
+    preset. Returns (wav_path, error). Requires TargetDir (no modal freeze)."""
+    import time
+    td = _render_dir()
+    # a stale file with this exact name would make Resolve write name_1.wav etc.
+    for ext in (".wav", ".aif", ".aiff"):
+        stale = os.path.join(td, name + ext)
+        if os.path.isfile(stale):
+            try: os.remove(stale)
+            except OSError: pass
+    # snapshot render mode/format/codec so we can restore the user's Deliver setup
+    prev_mode = proj.GetCurrentRenderMode()
+    prev_fc = proj.GetCurrentRenderFormatAndCodec() or {}
+    def _restore():
+        try:
+            if prev_mode is not None:
+                proj.SetCurrentRenderMode(prev_mode)
+            if prev_fc.get("format") and prev_fc.get("codec"):
+                proj.SetCurrentRenderFormatAndCodec(prev_fc["format"], prev_fc["codec"])
+        except Exception:
+            pass
+    if not proj.LoadRenderPreset("Audio Only"):
+        return None, "Could not load 'Audio Only' render preset"
+    proj.SetCurrentRenderMode(1)
+    if not proj.SetRenderSettings({"TargetDir": td, "CustomName": name,
+                                   "MarkIn": int(mark_in), "MarkOut": int(mark_out)}):
+        _restore()
+        return None, "SetRenderSettings failed"
+    job = proj.AddRenderJob()
+    if not job:
+        _restore()
+        return None, "AddRenderJob returned empty (empty range or no audio?)"
+    proj.StartRendering([job])
+    waited = 0
+    while waited < timeout:
+        time.sleep(1)
+        waited += 1
+        if not proj.IsRenderingInProgress() and waited > 1:
+            break
+    status = proj.GetRenderJobStatus(job) or {}
+    proj.DeleteRenderJob(job)
+    _restore()
+    if status.get("JobStatus") != "Complete":
+        return None, f"render did not complete: {status}"
+    wav = os.path.join(td, name + ".wav")
+    return (wav if os.path.isfile(wav) else None), (None if os.path.isfile(wav) else "output wav not found")
+
+@mcp.tool()
+def timeline_transcript(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Word-accurate transcript of the current timeline, in TIMELINE frames.
+
+    Timeline-wise (Weg A): renders the timeline's AUDIO for the chosen range via
+    the 'Audio Only' preset, transcribes it with whisper (word timestamps), and
+    maps every word straight to timeline frames — no source/multicam/offset math,
+    and only what's actually on the timeline gets transcribed. This is the
+    decision surface for agentic A-roll editing.
+
+      tl_frame = render_start + round(word_sec * fps)
+
+    Scope: uses the timeline's Mark In/Out if set (or explicit mark_in/mark_out),
+    otherwise the whole timeline. Result cached by (timeline, range, model); the
+    rendered WAV is transient (deleted after transcribe unless keep_audio).
+
+    Parameters:
+      model='large-v3', language=None, mark_in=None, mark_out=None, force=False,
+      write_srt=False, srt_path=None, keep_audio=False (keep a 16k-mono mp3)
+    Returns {timeline, range, word_count, words:[{i,word,tl_start,tl_end,prob}], cached}.
+    """
+    import json as _json, hashlib, subprocess
+    p = params or {}
+    try:
+        from src.utils import whisper_transcribe as wt
+    except Exception:
+        from utils import whisper_transcribe as wt
+
+    proj, tl, err = _get_tl()
+    if err:
+        return err
+    fps = _tl_fps(tl)
+    tstart, tend = tl.GetStartFrame(), tl.GetEndFrame()
+
+    # resolve range: explicit params > timeline Mark In/Out > whole timeline.
+    # Explicit mark_in/mark_out are ABSOLUTE timeline frames (like GetStartFrame).
+    mark_in, mark_out = p.get("mark_in"), p.get("mark_out")
+    if mark_in is None or mark_out is None:
+        mio = tl.GetMarkInOut() or {}
+        vid = mio.get("video") or {}
+        if "in" in vid and "out" in vid:
+            # GetMarkInOut returns frames RELATIVE to the timeline start (0-based),
+            # so always add tstart to get absolute frames (no <tstart heuristic —
+            # that breaks once the mark is further in than the start-TC offset).
+            mark_in = int(vid["in"]) + tstart
+            mark_out = int(vid["out"]) + tstart
+        else:
+            mark_in, mark_out = tstart, tend
+    mark_in, mark_out = int(mark_in), int(mark_out)
+    # clamp into the timeline and sanity-check
+    mark_in = max(tstart, min(mark_in, tend))
+    mark_out = max(tstart, min(mark_out, tend))
+    if mark_out <= mark_in:
+        return _err(f"Invalid range: mark_in={mark_in} >= mark_out={mark_out} "
+                    f"(timeline {tstart}..{tend}).")
+    model = p.get("model", "large-v3")
+
+    # cache by (timeline, range, model, lang)
+    key = hashlib.sha1(f"{tl.GetName()}|{mark_in}|{mark_out}|{model}|{p.get('language')}".encode()).hexdigest()[:16]
+    cache_path = os.path.join(_whisper_cache_dir(), "tl_" + key + ".json")
+    if not p.get("force") and os.path.isfile(cache_path):
+        with open(cache_path, encoding="utf-8") as f:
+            res = _json.load(f)
+        res["cached"] = True
+        return res
+
+    # render audio for the range
+    wav, rerr = _render_timeline_audio(proj, mark_in, mark_out, "tl_transcript_" + key)
+    if rerr:
+        return _err(rerr)
+    try:
+        tr = wt.transcribe(wav, model=model, language=p.get("language"), word_timestamps=True)
+    except Exception as e:
+        try: os.remove(wav)
+        except OSError: pass
+        return _err(str(e))
+
+    words = []
+    for seg in tr.get("segments", []):
+        for w in seg.get("words", []):
+            words.append({
+                "word": w["word"].strip(),
+                "tl_start": int(round(mark_in + w["start"] * fps)),
+                "tl_end": int(round(mark_in + w["end"] * fps)),
+                "prob": w.get("prob", 0.0),
+            })
+    for i, w in enumerate(words):
+        w["i"] = i
+
+    result = {"success": True, "timeline": tl.GetName(), "range": [mark_in, mark_out],
+              "language": tr.get("language"), "word_count": len(words), "words": words,
+              "cached": False}
+
+    if p.get("write_srt"):
+        lines = []
+        for i, w in enumerate(words, 1):
+            lines.append(f"{i}\n{_frame_to_srt(w['tl_start'] - tstart, fps)} --> "
+                         f"{_frame_to_srt(max(w['tl_end'], w['tl_start'] + 1) - tstart, fps)}\n{w['word']}\n")
+        srt_path = p.get("srt_path") or os.path.join(_captions_dir(), "timeline_transcript.srt")
+        with open(srt_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+        result["srt_path"] = srt_path
+
+    # keep a tiny mp3 if requested, else drop the transient WAV
+    if p.get("keep_audio"):
+        mp3 = wav.rsplit(".", 1)[0] + ".mp3"
+        subprocess.run(["ffmpeg", "-y", "-i", wav, "-ac", "1", "-ar", "16000", "-b:a", "64k", mp3],
+                       capture_output=True)
+        result["audio_mp3"] = mp3 if os.path.isfile(mp3) else None
+    try:
+        os.remove(wav)
+    except OSError:
+        pass
+
+    # cache only a non-empty transcript (don't lock in a silent/mis-ranged pass);
+    # write atomically so a killed process can't leave a truncated cache file
+    if words:
+        tmp = cache_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            _json.dump(result, f, ensure_ascii=False)
+        os.replace(tmp, cache_path)
+    return result
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# EXT TOOL: assemble  (multi-clip text-based cut -> new timeline)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@mcp.tool()
+def assemble(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Assemble a cut across MULTIPLE source clips onto a new timeline.
+
+    The multi-clip form of rough_cut: an agent selects ordered passages from any
+    number of source clips (from their transcripts) and this renders them in order.
+
+    Parameters:
+      segments (required) — [{clip_name|clip_unique_id, start_sec, end_sec}, ...] in order
+      timeline_name='ASSEMBLY'
+    Returns the new timeline, segment count and total frames.
+    """
+    p = params or {}
+    segs = p.get("segments")
+    if not isinstance(segs, list) or not segs:
+        return _err("segments (list of {clip_name|clip_unique_id, start_sec, end_sec}) is required")
+    pm, proj, mp, merr = _get_mp()
+    if merr:
+        return merr
+
+    clip_cache = {}
+    clip_infos = []
+    for i, s in enumerate(segs):
+        key = s.get("clip_unique_id") or s.get("clip_name")
+        if key not in clip_cache:
+            clip_cache[key] = _find_pool_clip(mp, s.get("clip_name"), s.get("clip_unique_id"))
+        clip = clip_cache[key]
+        if not clip:
+            return _err(f"Segment {i}: clip not found ({key}).")
+        try:
+            fps = float(clip.GetClipProperty("FPS"))
+        except Exception:
+            return _err(f"Segment {i}: could not read clip FPS.")
+        total = int(clip.GetClipProperty("Frames") or 0)
+        sf = int(round(float(s["start_sec"]) * fps))
+        ef = int(round(float(s["end_sec"]) * fps)) - 1
+        if total:
+            sf = max(0, min(sf, total - 1))
+            ef = max(0, min(ef, total - 1))
+        else:
+            sf = max(0, sf)
+        if ef < sf:
+            return _err(f"Segment {i}: start_sec at/after clip end or end<=start.")
+        clip_infos.append({"mediaPoolItem": clip, "startFrame": sf, "endFrame": ef})
+
+    name = p.get("timeline_name", "ASSEMBLY")
+    tl = mp.CreateEmptyTimeline(name)
+    if not tl:
+        return _err(f"Failed to create timeline '{name}' (name may already exist).")
+    proj.SetCurrentTimeline(tl)
+    appended = mp.AppendToTimeline(clip_infos)
+    frames = sum(ci["endFrame"] - ci["startFrame"] + 1 for ci in clip_infos)
+    return {"success": bool(appended), "timeline": name, "segments": len(clip_infos),
+            "total_frames": frames, "clips_used": len([k for k in clip_cache if clip_cache[k]])}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# EXT TOOL: cut_points  (clean cut candidates from inter-word silence)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@mcp.tool()
+def cut_points(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Find clean cut points in a source clip: the silence gaps between words.
+
+    whisper word timings locate the words; the actual cut lands in the middle of
+    the gap between them, so cuts never fall mid-word.
+
+    Parameters:
+      file_path (required) — source audio/video, model='turbo', language=None,
+      min_gap_sec=0.3, force=False
+    Returns {cuts:[{after_word, before_word, gap_sec, cut_sec, cut_frame}], fps}.
+    """
+    p = params or {}
+    try:
+        from src.utils import whisper_transcribe as wt
+    except Exception:
+        from utils import whisper_transcribe as wt
+    fp = p.get("file_path")
+    if not fp or not os.path.isfile(os.path.expanduser(fp)):
+        return _err("file_path is required and must exist")
+    try:
+        res, _ = _whisper_transcribe_cached(
+            wt, fp, p.get("model", wt.DEFAULT_MODEL), p.get("language"), True, bool(p.get("force")))
+    except Exception as e:
+        return _err(str(e))
+    words = [w for seg in res.get("segments", []) for w in seg.get("words", [])]
+    # real fps: explicit param, else probe the file (never silently assume 25)
+    fps = p.get("fps")
+    if not fps:
+        try:
+            import subprocess
+            out = subprocess.check_output(
+                ["ffprobe", "-v", "quiet", "-select_streams", "v:0",
+                 "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0",
+                 os.path.expanduser(fp)], text=True).strip()
+            num, den = (out.split("/") + ["1"])[:2]
+            fps = float(num) / float(den) if float(den) else float(num)
+        except Exception:
+            fps = None
+    if not fps:
+        return _err("Could not determine fps (no video stream?); pass fps explicitly.")
+    fps = float(fps)
+    min_gap = float(p.get("min_gap_sec", 0.3))
+    cuts = []
+    for a, b in zip(words, words[1:]):
+        gap = b["start"] - a["end"]
+        if gap >= min_gap:
+            cut_sec = (a["end"] + b["start"]) / 2.0
+            cuts.append({"after_word": a["word"].strip(), "before_word": b["word"].strip(),
+                         "gap_sec": round(gap, 3), "cut_sec": round(cut_sec, 3),
+                         "cut_frame": int(round(cut_sec * fps))})
+    return {"success": True, "cuts": cuts, "count": len(cuts), "fps": fps,
+            "note": "cut_frame is source-clip relative; add item mapping for timeline frames."}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# EXT TOOL: edit_from_transcript  (agentic text-based editing — keystone)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@mcp.tool()
+def edit_from_transcript(params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Build a NEW timeline from keep-ranges chosen on the CURRENT timeline (in
+    timeline frames). The execution step of agentic text-based editing.
+
+    An agent reads the timeline's transcript (via `subtitle` export of DaVinci's
+    word-level subtitles), decides which passages to KEEP, and passes those ranges
+    here as absolute timeline frames. Each kept range is mapped back to its source
+    clip(s) via the existing timeline items (GetSourceStartFrame) — works for
+    multicam and mixed sources — and reassembled onto a fresh timeline.
+
+    Parameters:
+      keep_ranges (required) — [{tl_start, tl_end}, ...] absolute timeline frames, in order
+      timeline_name='TEXT CUT'
+      track_type='video', track_index=1  (which track's items define the source mapping)
+    Returns {timeline, segments, total_frames, dropped}.
+    """
+    p = params or {}
+    ranges = p.get("keep_ranges")
+    if not isinstance(ranges, list) or not ranges:
+        return _err("keep_ranges (list of {tl_start, tl_end} in timeline frames) is required")
+    pm, proj, mp, merr = _get_mp()
+    if merr:
+        return merr
+    src_tl = proj.GetCurrentTimeline()
+    if not src_tl:
+        return _err("No current timeline")
+    tt, ti = p.get("track_type", "video"), int(p.get("track_index", 1))
+    items = src_tl.GetItemListInTrack(tt, ti) or []
+    if not items:
+        return _err(f"No items on {tt} track {ti} of the current timeline.")
+
+    # normalize + sort items by timeline position with their span
+    spans = []
+    for it in items:
+        mpi = it.GetMediaPoolItem()
+        if not mpi:
+            continue
+        s = it.GetStart()
+        spans.append({"item": it, "mpi": mpi, "tl_start": s,
+                      "tl_end": s + it.GetDuration(), "src_in": it.GetSourceStartFrame()})
+    spans.sort(key=lambda x: x["tl_start"])
+
+    clip_infos = []
+    dropped = []
+    for idx, rg in enumerate(ranges):
+        try:
+            a, b = int(rg["tl_start"]), int(rg["tl_end"])
+        except (KeyError, TypeError, ValueError):
+            return _err(f"keep_range {idx}: needs integer tl_start and tl_end")
+        if b <= a:
+            dropped.append({"range": rg, "why": "tl_end<=tl_start"})
+            continue
+        # collect every item this range overlaps, mapping the overlap to source frames
+        hit = False
+        for sp in spans:
+            os_ = max(a, sp["tl_start"])
+            oe = min(b, sp["tl_end"])
+            if oe <= os_:
+                continue
+            src_in = sp["src_in"] + (os_ - sp["tl_start"])
+            src_out = sp["src_in"] + (oe - sp["tl_start"]) - 1
+            if src_out < src_in:
+                continue
+            clip_infos.append({"mediaPoolItem": sp["mpi"], "startFrame": src_in, "endFrame": src_out})
+            hit = True
+        if not hit:
+            dropped.append({"range": rg, "why": "no timeline item overlaps this range"})
+
+    if not clip_infos:
+        return _err(f"No keep-ranges mapped to source segments. Dropped: {dropped}")
+
+    name = p.get("timeline_name", "TEXT CUT")
+    new_tl = mp.CreateEmptyTimeline(name)
+    if not new_tl:
+        return _err(f"Failed to create timeline '{name}' (name may already exist).")
+    proj.SetCurrentTimeline(new_tl)
+    appended = mp.AppendToTimeline(clip_infos)
+    frames = sum(ci["endFrame"] - ci["startFrame"] + 1 for ci in clip_infos)
+    result = {"success": bool(appended), "timeline": name, "segments": len(clip_infos),
+              "total_frames": frames, "kept_ranges": len(ranges) - len(dropped)}
+    if dropped:
+        result["dropped"] = dropped
+    return result
+
 
 if __name__ == "__main__":
     # Support --full flag to run the 342-tool granular server instead
