@@ -66,7 +66,10 @@ mcp = FastMCP(
     instructions=(
         "DaVinci Resolve MCP Server — controls Resolve via its Scripting API. "
         "Tools automatically launch Resolve if it is not running (may take up to 60s on first call). "
-        "If a tool returns a connection error, Resolve Studio may not be installed or external scripting is disabled."
+        "If a tool returns a connection error, Resolve Studio may not be installed or external scripting is disabled. "
+        "BEFORE scripting anything non-trivial, read the playbook of what works and what doesn't: "
+        + os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "RESOLVE-PLAYBOOK.md")
+        + " (multicam via FCPXML, AppendToTimeline semantics, subtitle/Fusion limits, backups, no renders without go)."
     ),
 )
 

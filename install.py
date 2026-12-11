@@ -412,7 +412,7 @@ def install_dependencies(venv_path, project_dir):
 
     # Install MCP SDK
     subprocess.run(
-        [str(pip), "install", "-q", "mcp[cli]"],
+        [str(pip), "install", "-q", "mcp[cli]<2"],
         check=True, capture_output=True
     )
 
