@@ -173,11 +173,12 @@ some calls need it to be the CURRENT timeline: `project.SetCurrentTimeline(t)` f
 
 - `timeline.AddMarker` colors: Blue, Cyan, Green, Yellow, Red, Pink, Purple, Fuchsia, Rose, Lavender, Sky, Mint, Lemon, Sand, Cocoa, Cream. **"Orange" is invalid** and AddMarker silently returns False; always check the return value.
 
-## 7. FCPXML import limits (Resolve 21.2.1)
+## 7. FCPXML import: several multicams in one file
 
-- One multicam per FCPXML: a file with 2+ `<media><multicam>` (even without shared assets) crashed
-  Resolve on import (signal 11). Import multicams/edits one per file.
-- Stacking angles works with one multicam: spine `mc-clip` ang1 video + connected `mc-clip lane="1"`
-  ang2 video (V2) + `lane="-1"` ang1 audio, child offset/start on the 180000 base.
-- Several interviews in one timeline: import one stacked timeline per multicam, then copy/paste them
-  together in the UI (the API cannot copy timeline items between timelines).
+- **angleIDs must be unique across the whole file.** Two multicams that both use "ang1"/"ang2"
+  crash Resolve on import (signal 11, seen on 21.1 and 21.2.1). Prefix them per multicam
+  (`mc1ang1`, `mc2ang1`, ...) in `mc-angle` AND every `mc-source`; prefix asset ids too, keep one `format`.
+  With unique ids, 2+ multicams import fine into one timeline.
+- Stacking angles works: spine `mc-clip` ang1 video + connected `mc-clip lane="1"` ang2 video (V2)
+  + `lane="-1"` ang1 audio, child offset/start on the 180000 base. Gaps between interviews: `<gap>` in the spine.
+- With offline media, `importSourceClips: True` returns None; `False` imports (clips offline).
